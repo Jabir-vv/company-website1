@@ -1,0 +1,171 @@
+
+pipeline {
+    agent none
+
+    environment {
+        DOCKERHUB_USERNAME = 'DOCKERHUB_USERNAME'
+        DOCKERHUB_REPOSITORY = 'DOCKERHUB_REPOSITORY'
+        DOCKERHUB_CREDENTIAL_ID = 'DOCKERHUB_CREDENTIAL_ID'
+        GITHUB_REPOSITORY_URL = 'GITHUB_REPOSITORY_URL'
+
+        APP_NAME = 'company-website'
+        IMAGE_TAG = "${BUILD_NUMBER}"
+    }
+
+    stages {
+
+        // BUILD SERVER
+        stage('Build and Push Docker Image') {
+
+            agent {
+                label 'build-server'
+            }
+
+            steps {
+
+                echo 'Checking out GitHub repository...'
+
+                // Fetch source code from GitHub
+                git branch: 'main',
+                    url: "${GITHUB_REPOSITORY_URL}"
+
+                // Build Docker image
+                echo 'Building Docker image...'
+
+                sh '''
+                    docker build \
+                        -t ${DOCKERHUB_USERNAME}/${DOCKERHUB_REPOSITORY}:${IMAGE_TAG} .
+
+                    docker tag \
+                        ${DOCKERHUB_USERNAME}/${DOCKERHUB_REPOSITORY}:${IMAGE_TAG} \
+                        ${DOCKERHUB_USERNAME}/${DOCKERHUB_REPOSITORY}:latest
+                '''
+
+                // Login to Docker Hub and push images
+                echo 'Pushing Docker image to Docker Hub...'
+
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: "${DOCKERHUB_CREDENTIAL_ID}",
+                        usernameVariable: 'DOCKER_USER',
+                        passwordVariable: 'DOCKER_PASSWORD'
+                    )
+                ]) {
+
+                    sh '''
+                        set +x
+
+                        echo "$DOCKER_PASSWORD" | docker login \
+                            --username "$DOCKER_USER" \
+                            --password-stdin
+
+                        docker push \
+                            ${DOCKERHUB_USERNAME}/${DOCKERHUB_REPOSITORY}:${IMAGE_TAG}
+
+                        docker push \
+                            ${DOCKERHUB_USERNAME}/${DOCKERHUB_REPOSITORY}:latest
+
+                        docker logout
+                    '''
+                }
+            }
+        }
+
+
+        // DEPLOY SERVER
+        stage('Deploy Application') {
+
+            agent {
+                label 'deploy-server'
+            }
+
+            steps {
+
+                echo 'Starting application deployment...'
+
+                // Authenticate and pull image
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: "${DOCKERHUB_CREDENTIAL_ID}",
+                        usernameVariable: 'DOCKER_USER',
+                        passwordVariable: 'DOCKER_PASSWORD'
+                    )
+                ]) {
+
+                    sh '''
+                        set +x
+
+                        echo "$DOCKER_PASSWORD" | docker login \
+                            --username "$DOCKER_USER" \
+                            --password-stdin
+
+                        docker pull \
+                            ${DOCKERHUB_USERNAME}/${DOCKERHUB_REPOSITORY}:${IMAGE_TAG}
+
+                        docker logout
+                    '''
+                }
+
+                // Stop and remove previous container
+                echo 'Removing previous application container...'
+
+                sh '''
+                    docker rm -f ${APP_NAME} || true
+                '''
+
+                // Start new application container
+                echo 'Starting new application container...'
+
+                sh '''
+                    docker run -d \
+                        --name ${APP_NAME} \
+                        --restart unless-stopped \
+                        -p 9090:80 \
+                        ${DOCKERHUB_USERNAME}/${DOCKERHUB_REPOSITORY}:${IMAGE_TAG}
+                '''
+
+                // Verify application deployment
+                echo 'Checking application availability...'
+
+                sh '''
+                    for i in $(seq 1 15); do
+
+                        if curl -fsS http://localhost:9090/ > /dev/null; then
+                            echo "SUCCESS: Application is running!"
+                            exit 0
+                        fi
+
+                        echo "Waiting for application..."
+                        sleep 2
+
+                    done
+
+                    echo "ERROR: Application deployment verification failed!"
+
+                    docker logs ${APP_NAME}
+
+                    exit 1
+                '''
+
+            }
+        }
+    }
+
+    post {
+
+        success {
+            echo 'SUCCESS: Jenkins CI/CD pipeline completed!'
+            echo 'Website deployed on port 9090.'
+            echo 'URL: http://DEPLOY_SERVER_IP:9090'
+        }
+
+        failure {
+            echo 'ERROR: Jenkins pipeline failed!'
+            echo 'Check Jenkins Console Output for details.'
+        }
+
+        always {
+            echo 'Pipeline execution completed.'
+        }
+    }
+}
